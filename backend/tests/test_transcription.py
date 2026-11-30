@@ -17,6 +17,8 @@ from app.services.transcription import (
     get_audio_duration,
     FasterWhisperTranscriptionService,
 )
+from app.services.model_manager import SharedWhisperModelManager
+from app.services.model_manager import InferenceCapacityError
 
 
 class FakeService:
@@ -131,8 +133,8 @@ class CapturingModel:
 
 def test_mixed_mode_uses_supported_multilingual_transcribe_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     model = CapturingModel()
-    service = FasterWhisperTranscriptionService(Settings(whisper_enable_script_retry=False))
-    service._model = model
+    settings = Settings(whisper_enable_script_retry=False)
+    service = FasterWhisperTranscriptionService(settings, SharedWhisperModelManager(settings, lambda *_args: model))
     monkeypatch.setattr("app.services.transcription.get_audio_duration", lambda _path: 1.0)
 
     result = service.transcribe(tmp_path / "confirmed-mixed.wav", "hi-en")
@@ -167,7 +169,7 @@ def test_excessive_duration_is_rejected(client: TestClient, monkeypatch: pytest.
     assert upload(client).status_code == 422
 
 
-@pytest.mark.parametrize("error,status_code", [(ModelInitializationError(), 503), (InferenceError(), 500)])
+@pytest.mark.parametrize("error,status_code", [(ModelInitializationError(), 503), (InferenceCapacityError(), 429), (InferenceError(), 500)])
 def test_service_errors_are_safe(client: TestClient, error: Exception, status_code: int) -> None:
     override_service(FakeService(error))
     response = upload(client)

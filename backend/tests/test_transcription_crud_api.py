@@ -4,12 +4,14 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi import HTTPException
 
 from app.db.session import get_db
 from app.core.security import current_session, require_csrf
 from app.main import app
 from app.models.anonymous_session import AnonymousSession
 from app.models.transcription import SavedTranscription
+from app.api.routes.transcriptions import get_transcription
 
 
 class FakeSession:
@@ -115,3 +117,22 @@ def test_crud_validation_and_page_bounds(client: TestClient) -> None:
     assert client.post("/api/transcriptions", json={"title": " ", "text": "text", "source_type": "upload"}).status_code == 422
     assert client.get("/api/transcriptions?page_size=101").status_code == 422
     assert client.patch(f"/api/transcriptions/{uuid4()}", json={}).status_code == 422
+
+
+def test_record_lookup_is_scoped_to_the_current_anonymous_session() -> None:
+    class CapturingDatabase:
+        statement: object | None = None
+
+        def scalar(self, statement: object) -> None:
+            self.statement = statement
+            return None
+
+    database = CapturingDatabase()
+    visitor = AnonymousSession(id=uuid4(), token_hash="visitor-b", expires_at=datetime.now(UTC))
+    with pytest.raises(HTTPException) as error:
+        get_transcription(uuid4(), database, visitor)
+
+    assert getattr(error.value, "status_code", None) == 404
+    compiled = database.statement.compile()
+    assert visitor.id in compiled.params.values()
+    assert "owner_session_id" in str(database.statement)

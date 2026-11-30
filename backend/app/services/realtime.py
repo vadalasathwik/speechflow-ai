@@ -9,6 +9,11 @@ from typing import Literal
 import numpy as np
 
 from app.core.config import Settings, get_settings
+from app.services.model_manager import (
+    InferenceCapacityError,
+    SharedWhisperModelManager,
+    get_shared_model_manager,
+)
 from app.services.script_detection import detect_output_script, has_hindi_candidate_evidence
 from app.services.transcription_quality import assess_transcription
 
@@ -31,18 +36,9 @@ class InferenceResult:
 class RealtimeTranscriber:
     """One lazy model and one bounded inference lane shared by live sessions."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, model_manager: SharedWhisperModelManager | None = None) -> None:
         self.settings = settings or get_settings()
-        self._model: object | None = None
-        self._lock = threading.Lock()
-        self._slots = threading.BoundedSemaphore(self.settings.max_concurrent_transcriptions)
-
-    def _model_instance(self) -> object:
-        with self._lock:
-            if self._model is None:
-                from faster_whisper import WhisperModel
-                self._model = WhisperModel(self.settings.whisper_model, device=self.settings.whisper_device, compute_type=self.settings.whisper_compute_type)
-        return self._model
+        self._model_manager = model_manager or get_shared_model_manager()
 
     def infer(self, samples: np.ndarray, mode: Mode, final: bool = False) -> InferenceResult:
         if not len(samples):
@@ -50,8 +46,8 @@ class RealtimeTranscriber:
         started = time.perf_counter()
         language = None if mode == "auto" else ("hi" if mode == "hi-en" else mode)
         try:
-            with self._slots:
-                segments, info = self._model_instance().transcribe(
+            with self._model_manager.inference_slot() as model:
+                segments, info = model.transcribe(
                     samples.astype(np.float32), task="transcribe", language=language,
                     multilingual=mode in {"auto", "hi-en"}, initial_prompt=MIXED_PROMPT if mode == "hi-en" else None,
                     vad_filter=True, beam_size=5, temperature=0.0, condition_on_previous_text=False,
@@ -62,11 +58,13 @@ class RealtimeTranscriber:
                 # Keep partial latency low. The complete final recording gets one bounded
                 # Hindi candidate pass only for Arabic-script auto output with Hindi evidence.
                 if final and mode == "auto" and has_hindi_candidate_evidence(str(info.language), getattr(info, "all_language_probs", None), detect_output_script(text)):
-                    retry_segments, retry_info = self._model_instance().transcribe(samples.astype(np.float32), task="transcribe", language="hi", multilingual=False, initial_prompt=None, vad_filter=True, beam_size=3, temperature=0.2, condition_on_previous_text=False)
+                    retry_segments, retry_info = model.transcribe(samples.astype(np.float32), task="transcribe", language="hi", multilingual=False, initial_prompt=None, vad_filter=True, beam_size=3, temperature=0.2, condition_on_previous_text=False)
                     retry_text = " ".join(segment.text.strip() for segment in retry_segments).strip()
                     if detect_output_script(retry_text) == "Devanagari" and not assess_transcription(retry_text).severe_repetition:
                         text, detected, probability = retry_text, "hi", None
                 return InferenceResult(text, time.perf_counter() - started, detected, probability)
+        except InferenceCapacityError as exc:
+            raise RealtimeError("Speech recognition is busy. Try again shortly.") from exc
         except Exception as exc:
             raise RealtimeError("Speech recognition failed.") from exc
 

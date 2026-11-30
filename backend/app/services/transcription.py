@@ -6,6 +6,12 @@ from pathlib import Path
 from typing import Literal
 
 from app.core.config import Settings, get_settings
+from app.services.model_manager import (
+    InferenceCapacityError,
+    ModelInitializationError,
+    SharedWhisperModelManager,
+    get_shared_model_manager,
+)
 from app.services.script_detection import detect_output_script, has_hindi_candidate_evidence, script_warning
 from app.services.transcription_quality import assess_transcription
 
@@ -23,10 +29,6 @@ class TranscriptionError(Exception):
 
 class InvalidAudioError(TranscriptionError):
     """The uploaded bytes could not be decoded as supported audio."""
-
-
-class ModelInitializationError(TranscriptionError):
-    """The local Faster-Whisper model could not be initialized."""
 
 
 class InferenceError(TranscriptionError):
@@ -110,32 +112,13 @@ def get_audio_duration(path: Path) -> float:
 class FasterWhisperTranscriptionService:
     """Thread-safe, lazily initialized adapter around Faster-Whisper."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, model_manager: SharedWhisperModelManager | None = None) -> None:
         self.settings = settings or get_settings()
-        self._model: object | None = None
-        self._model_lock = threading.Lock()
-        self._inference_slots = threading.BoundedSemaphore(self.settings.max_concurrent_transcriptions)
-
-    def _get_model(self) -> object:
-        if self._model is not None:
-            return self._model
-        with self._model_lock:
-            if self._model is None:
-                try:
-                    from faster_whisper import WhisperModel
-
-                    self._model = WhisperModel(
-                        self.settings.whisper_model,
-                        device=self.settings.whisper_device,
-                        compute_type=self.settings.whisper_compute_type,
-                    )
-                except Exception as exc:
-                    raise ModelInitializationError("Speech recognition model is unavailable.") from exc
-        return self._model
+        self._model_manager = model_manager or get_shared_model_manager()
 
     def warm_up(self) -> None:
         """Load the approved model during controlled process startup."""
-        self._get_model()
+        self._model_manager.warm_up()
 
     def _run_transcription(self, model: object, audio_path: Path, language: str | None, initial_prompt: str | None, multilingual: bool, beam_size: int | None = None, temperature: float | None = None):
         return model.transcribe(
@@ -152,13 +135,12 @@ class FasterWhisperTranscriptionService:
         """Run blocking inference. Call this from a worker thread in web handlers."""
         started = time.perf_counter()
         try:
-            model = self._get_model()
             requested_language = language or self.settings.whisper_language
             recognition_mode = requested_language
             selected_language = None if requested_language == "auto" else ("hi" if requested_language == "hi-en" else requested_language)
             initial_prompt = HINDI_ENGLISH_PROMPT if requested_language == "hi-en" else None
             multilingual = requested_language in {"auto", "hi-en"}
-            with self._inference_slots:
+            with self._model_manager.inference_slot() as model:
                 segments, info = self._run_transcription(model, audio_path, selected_language, initial_prompt, multilingual)
                 result_segments = [
                     SegmentResult(start=float(segment.start), end=float(segment.end), text=segment.text.strip())
@@ -186,7 +168,7 @@ class FasterWhisperTranscriptionService:
                     if retry_is_devanagari or (quality.severe_repetition and not retry_quality.severe_repetition) or (warning and not script_warning(str(retry_info.language), retry_script, recognition_mode)):
                         original_text = text
                         result_segments, text, output_script, warning, info, quality = retry_results, retry_text, retry_script, script_warning(str(retry_info.language), retry_script, recognition_mode), retry_info, retry_quality
-        except ModelInitializationError:
+        except (ModelInitializationError, InferenceCapacityError):
             raise
         except Exception as exc:
             raise InferenceError("Speech recognition failed.") from exc

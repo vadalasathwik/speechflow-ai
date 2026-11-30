@@ -11,6 +11,7 @@ from app.core.config import Settings, get_settings
 from app.schemas.transcription import TranscriptionResponse, TranscriptionSegment
 from app.services.transcription import (
     FasterWhisperTranscriptionService,
+    InferenceCapacityError,
     InferenceError,
     InvalidAudioError,
     ModelInitializationError,
@@ -87,6 +88,8 @@ async def transcribe_audio(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="The uploaded file is not valid audio.") from None
     except ModelInitializationError:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Speech recognition model is unavailable.") from None
+    except InferenceCapacityError:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Speech recognition is busy. Try again shortly.") from None
     except InferenceError:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Speech recognition failed.") from None
     finally:
